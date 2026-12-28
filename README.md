@@ -11,7 +11,7 @@ Two lines: the state of the session, then where it runs.
 | Segment | Meaning |
 |---|---|
 | `Opus 5.5 (max)` | Model and effort level. `⚡fast` when fast mode is on. |
-| `● headroom:8787` | The session's API calls go through a local proxy on that port. Green `●`: [Headroom](https://docs.headroomlabs.ai) is ready. Yellow `!`: Headroom is running but not ready, because it is starting up or one of its checks fails, such as reaching the API. Red `✗`: nothing answers, so the calls will fail. Dim `proxy:PORT`: a local proxy that is not Headroom. Yellow `no headroom`: Headroom is installed but this session bypasses it. Hidden if you use neither. |
+| `● headroom:8787` | The session's API calls go through a local proxy on that port. Green `●`: [Headroom](https://docs.headroomlabs.ai) is ready. Yellow `!`: Headroom is running but not ready, because it is starting up, it is stuck, or one of its checks fails, such as reaching the API. Red `✗`: the connection fails, so the calls will fail too. Dim `headroom:PORT`: Headroom has not answered yet, or there is no curl to check it. Dim `proxy:PORT`: a local proxy that is not Headroom. Yellow `no headroom`: Headroom is installed but this session bypasses it. Hidden if you use neither. |
 | `≈$12.35 1h12m` | Estimated session cost at API list prices, and session time. |
 | `ctx 46% of 1M` | Context window used, and the size of that window for the model in use (`200k`, `1M`). Green below 60%, yellow up to 79%, red from 80%. |
 | `❄` | The prompt cache has expired: your next message re-sends the whole context at full price. |
@@ -49,8 +49,8 @@ To install by hand, copy `statusline.sh` to `~/.claude/` and add this to `~/.cla
 
 ## Tips
 
-- Countdowns and session time change when Claude Code refreshes the status line, which happens after each message. To keep them ticking while you are idle, add `"refreshInterval": 60` to the `statusLine` block.
-- A refresh takes about 10 ms, and about 50 ms when it has to ask git and the proxy again: one jq call, git status cached for 5 seconds per folder, the proxy checked at most every 15 seconds. That check waits half a second at most.
+- Countdowns, session time and the state of the proxy change when Claude Code refreshes the status line, which happens after each message. To keep them current while you are idle, or while a call hangs, add `"refreshInterval": 30` to the `statusLine` block.
+- A refresh takes about 10 ms, and about 50 ms when it has to ask git and the proxy again: one jq call, git status cached for 5 seconds per folder, the proxy checked at most every 15 seconds. That check waits 0.7 seconds at most.
 - Claude Code draws the status line in grey, and the colours come from your terminal's palette, so the line follows a light or a dark theme.
 
 ## Development
@@ -59,7 +59,7 @@ To install by hand, copy `statusline.sh` to `~/.claude/` and add this to `~/.cla
 bash test/run.sh
 ```
 
-The tests feed sample payloads to the script in a clean environment. CI runs them on macOS and Linux.
+The tests feed sample payloads to the script in a clean environment, and run the installer in a temporary home folder. CI runs them on macOS and Linux.
 
 ## License
 

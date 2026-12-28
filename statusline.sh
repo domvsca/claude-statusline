@@ -8,10 +8,10 @@
 #   Opus 5.5 (max)   model and effort level; ⚡fast when fast mode is on
 #   ● headroom:8787  API calls go through the local proxy on that port (from ANTHROPIC_BASE_URL):
 #                    green ● = Headroom is ready · yellow ! = Headroom runs but is not ready (starting
-#                    up, or one of its checks fails, such as reaching the API) · red ✗ = nothing
-#                    answers, so the calls fail · dim "proxy:PORT" = a local proxy that is not
-#                    Headroom · yellow "no headroom" = Headroom is installed but this session
-#                    bypasses it
+#                    up, stuck, or one of its checks fails, such as reaching the API) · red ✗ = the
+#                    connection fails, and so do the calls · dim "headroom:PORT" = no answer yet, or
+#                    no curl to check it · dim "proxy:PORT" = a local proxy that is not Headroom ·
+#                    yellow "no headroom" = Headroom is installed but this session bypasses it
 #   ≈$12.35 1h12m    estimated session cost at API list prices, and session time
 #   ctx 46% of 1M    context window used, and its size for the model in use:
 #                    green <60%, yellow 60-79%, red 80%+
@@ -178,11 +178,12 @@ if command -v git >/dev/null 2>&1; then
   key=${cwd//[!A-Za-z0-9]/_}
   [ ${#key} -gt 150 ] && key=${key: -150}
   git_cache="$tmp/claude-statusline-git-$key"
-  g_ts="" g_dirty="" g_branch=""
-  [ -r "$git_cache" ] && read -r g_ts g_dirty g_branch < "$git_cache"
+  # two folders can share a file (my-app and my_app), so its second line says which one it is about
+  g_ts="" g_dirty="" g_branch="" g_cwd=""
+  { { read -r g_ts g_dirty g_branch; IFS= read -r g_cwd; } < "$git_cache"; } 2>/dev/null
   case "$g_ts" in ''|*[!0-9]*) g_ts=-999 ;; esac
   age=$((now - g_ts))
-  if [ "$age" -ge 0 ] && [ "$age" -lt 5 ]; then
+  if [ "$g_cwd" = "$cwd" ] && [ "$age" -ge 0 ] && [ "$age" -lt 5 ]; then
     branch=$g_branch dirty=$g_dirty
   else
     branch=$(git -C "$cwd" --no-optional-locks symbolic-ref --short -q HEAD 2>/dev/null ||
@@ -190,7 +191,7 @@ if command -v git >/dev/null 2>&1; then
     if [ -n "$branch" ] && [ -n "$(git -C "$cwd" --no-optional-locks status --porcelain 2>/dev/null)" ]; then
       dirty=1
     fi
-    printf '%s %s %s\n' "$now" "$dirty" "$branch" > "$git_cache" 2>/dev/null
+    { printf '%s %s %s\n%s\n' "$now" "$dirty" "$branch" "$cwd" > "$git_cache"; } 2>/dev/null
   fi
 fi
 
@@ -198,7 +199,7 @@ fi
 # where this session sends its API calls. A local URL is probed on /readyz (Headroom's readiness
 # endpoint: 200 when it can serve the calls, 503 when it cannot) at most every 15 s per port;
 # the result is shared by all sessions.
-px_port="" px_state="" px_hp="" px_label=proxy hr_bypassed=0
+px_port="" px_state="" px_late=0 px_hp="" px_url="" px_label=proxy hr_bypassed=0
 case "${ANTHROPIC_BASE_URL:-}" in
   http://127.0.0.1:*|http://localhost:*|https://127.0.0.1:*|https://localhost:*)
     px_hp=${ANTHROPIC_BASE_URL#*://}; px_hp=${px_hp%%/*}
@@ -208,34 +209,51 @@ case "${ANTHROPIC_BASE_URL:-}" in
 esac
 if [ -n "$px_port" ]; then
   px_cache="$tmp/claude-statusline-proxy-$px_port"
-  c_ts="" c_state=""
-  [ -r "$px_cache" ] && read -r c_ts c_state < "$px_cache"
+  # when it was probed, the result, and how many probes in a row it has left without an answer
+  c_ts="" c_state="" c_late=""
+  { read -r c_ts c_state c_late < "$px_cache"; } 2>/dev/null
   case "$c_ts" in ''|*[!0-9]*) c_ts=-999 c_state="" ;; esac
-  px_state=$c_state
+  case "$c_late" in ''|*[!0-9]*) c_late=0 ;; esac
+  px_state=$c_state px_late=$c_late
   age=$((now - c_ts))
   if [ -z "$px_state" ] || [ "$age" -lt 0 ] || [ "$age" -ge 15 ]; then
     if command -v curl >/dev/null 2>&1; then
-      res=$(curl -sk --connect-timeout 0.2 -m 0.5 -w '\n%{http_code}' \
-        "${ANTHROPIC_BASE_URL%%://*}://$px_hp/readyz" 2>/dev/null)
+      px_url="${ANTHROPIC_BASE_URL%%://*}://$px_hp"
+      # straight to the port, whatever ~/.curlrc (-q) and http_proxy say
+      res=$(curl -q --noproxy '*' -sk --connect-timeout 0.2 -m 0.5 -w '\n%{http_code}' \
+        "$px_url/readyz" 2>/dev/null)
       case $? in
         0)
+          px_late=0
           case "${res%$'\n'*}" in
             *headroom*) if [ "${res##*$'\n'}" = 200 ]; then px_state=headroom; else px_state=notready; fi ;;
             *) px_state=proxy ;;
           esac ;;
-        # no answer in time: a busy worker, or Headroom checking its upstream. Keep the last answer
-        28) [ -n "$px_state" ] || px_state=slow ;;
-        *) px_state=down ;;
+        # No answer in time. /readyz may be waiting for Headroom's check of its upstream (5 s at most,
+        # every 30 s), /livez never does. If that is silent too, the worker is busy, or stuck when it
+        # happens twice in a row
+        28)
+          if curl -q --noproxy '*' -skf -o /dev/null --connect-timeout 0.2 -m 0.2 "$px_url/livez" 2>/dev/null
+          then px_late=0; else px_late=$((px_late + 1)); fi
+          case "$px_state" in
+            headroom|notready) [ "$px_late" -ge 2 ] && px_state=notready ;;
+            proxy) ;;
+            *) px_state=slow ;;
+          esac ;;
+        *) px_state=down px_late=0 ;;
       esac
+      { printf '%s %s %s\n' "$now" "$px_state" "$px_late" > "$px_cache"; } 2>/dev/null
     else
-      [ -n "$px_state" ] || px_state=unknown
+      px_state=unknown px_late=0
     fi
-    printf '%s %s\n' "$now" "$px_state" > "$px_cache" 2>/dev/null
   fi
   case "$px_state" in
     headroom|notready) px_label=headroom ;;
     proxy) ;;
-    *) [ "${HEADROOM_PORT:-}" = "$px_port" ] && px_label=headroom ;;   # Headroom sets HEADROOM_PORT
+    *) if [ "${HEADROOM_PORT:-}" = "$px_port" ]; then   # Headroom sets HEADROOM_PORT
+         px_label=headroom
+         [ "$px_late" -ge 2 ] && px_state=notready   # stuck before it ever answered
+       fi ;;
   esac
 elif [ -d "$HOME/.headroom" ] || command -v headroom >/dev/null 2>&1; then
   hr_bypassed=1
@@ -276,7 +294,7 @@ build() {
     sep
     if [ "$px_state" = down ]; then put "✗ ${lbl}:${px_port}" "$RED"
     elif [ "$px_state" = notready ]; then put "! ${lbl}:${px_port}" "$YELLOW"
-    elif [ "$px_label" = headroom ]; then put "●" "$GREEN"; put " ${lbl}:${px_port}"
+    elif [ "$px_state" = headroom ]; then put "●" "$GREEN"; put " ${lbl}:${px_port}"
     else put "${lbl}:${px_port}" "$DIM"; fi
   elif [ "$hr_bypassed" = 1 ]; then
     sep; put "no ${hr}" "$YELLOW"

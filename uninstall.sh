@@ -8,7 +8,13 @@ target="$config/statusline.sh"
 settings="$config/settings.json"
 stamp=$(date +%Y%m%d-%H%M%S)
 
-if [ -f "$settings" ] && command -v jq >/dev/null 2>&1; then
+in_use=""
+if [ -f "$settings" ]; then
+  if ! command -v jq >/dev/null 2>&1; then
+    echo "jq is required to edit $settings: install it and run again," >&2
+    echo "or remove statusLine from that file and delete $target by hand" >&2
+    exit 1
+  fi
   cur=$(jq -r '.statusLine.command // empty' "$settings")
   if [ "$cur" = 'bash ~/.claude/statusline.sh' ] || [ "$cur" = "bash '$target'" ]; then
     cp -p "$settings" "$settings.bak-$stamp"
@@ -18,13 +24,16 @@ if [ -f "$settings" ] && command -v jq >/dev/null 2>&1; then
     echo "statusLine removed from settings.json (backup: $settings.bak-$stamp)"
   elif [ -n "$cur" ]; then
     echo "statusLine runs something else ($cur): left as is"
+    case "$cur" in *statusline.sh*) in_use=1 ;; esac   # maybe the same script, called in another way
   fi
 fi
 
-# delete the script only if it is ours (or a link left dangling by a deleted clone)
-if [ -L "$target" ] && [ ! -e "$target" ]; then
+# delete the script only if nothing runs it and it is ours (or a link left dangling by a deleted clone)
+if [ -n "$in_use" ] && [ -e "$target" ]; then
+  echo "$target left in place: statusLine may still run it"
+elif [ -L "$target" ] && [ ! -e "$target" ]; then
   rm -f "$target" && echo "removed $target"
-elif [ -e "$target" ] && grep -q 'claude-statusline' "$target" 2>/dev/null; then
+elif [ -e "$target" ] && grep -q 'domvsca/claude-statusline' "$target" 2>/dev/null; then
   rm -f "$target" && echo "removed $target"
 fi
 
