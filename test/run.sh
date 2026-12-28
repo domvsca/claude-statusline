@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Tests for statusline.sh. Run: bash test/run.sh
-# Each case feeds a JSON payload to the script in a clean environment and checks the output.
+# Tests for statusline.sh, install.sh and uninstall.sh. Run: bash test/run.sh
+# Each case feeds a JSON payload to the script in a clean environment and checks the output. The
+# installer runs in a temporary home folder.
 set -u
 cd "$(dirname "$0")/.." || exit 1
 root=$PWD
@@ -15,11 +16,16 @@ now=$(date +%s)
 esc=$'\033'
 nl=$'\n'
 sid=0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d
-mkdir -p "$work/tmp" "$work/home" "$work/home-hr/.headroom" "$work/nobin"
+mkdir -p "$work/tmp" "$work/home" "$work/home-hr/.headroom" "$work/nobin" "$work/nocurl" "$work/nojq"
+ln -s "$(command -v jq)" "$work/nocurl/jq"
+for b in cat date grep ls rm; do ln -s "$(command -v "$b")" "$work/nojq/$b"; done
 
 # a git repository on branch main with an uncommitted file
 repo="$work/my-app"
 git init -q "$repo" 2>/dev/null && git -C "$repo" symbolic-ref HEAD refs/heads/main && touch "$repo/new-file"
+# another one, whose name gives the same cache file
+twin="$work/my_app"
+git init -q "$twin" 2>/dev/null && git -C "$twin" symbolic-ref HEAD refs/heads/twin
 
 # run JSON [VAR=value ...]: sets $out (raw), $txt (no colours), $err (stderr)
 run() {
@@ -37,6 +43,9 @@ color() { case "$out" in *"$2"*) ok "$1" ;; *) bad "$1" "$(printf '%s' "$out" | 
 quiet() { if [ -z "$err" ]; then ok "$1: nothing on stderr"; else bad "$1: stderr" "$err"; fi; }
 # line2 NAME EXPECTED: the second line of the output, as a whole
 line2() { if [ "${txt#*"$nl"}" = "$2" ] && [ "$txt" != "${txt#*"$nl"}" ]; then ok "$1"; else bad "$1 (expected second line: $2)" "$txt"; fi; }
+is()    { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (expected: $3)" "$2"; fi; }
+there() { if [ -e "$2" ]; then ok "$1"; else bad "$1" "no file $2"; fi; }
+gone()  { if [ -e "$2" ] || [ -L "$2" ]; then bad "$1" "$2 is still there"; else ok "$1"; fi; }
 lo=$'\x80' hi=$'\xbf'
 width() ( LC_ALL=C; s=$1; c=${s//[!$lo-$hi]/}; echo $(( ${#s} - ${#c} )) )
 
@@ -79,6 +88,9 @@ color "branch in magenta, * in yellow" "${esc}[35mmain${esc}[0m${esc}[33m*"
 color "session id in dim" "${esc}[2m$sid"
 run "$(payload "$rl_ok")" HOME="$work"
 line2 "home folder shown as ~" "~/my-app │ main* │ $sid"
+run "$(payload "$rl_ok")"
+run "{\"workspace\":{\"current_dir\":\"$twin\"}}"
+line2 "a folder that shares the cache file: its own branch" "$twin │ twin"
 run "$deep" COLUMNS=60
 line2 "narrow: short session id" "/srv/aaaaaaaaaa/bbbbbbbbbb/cccccccccc/my-app │ 0a1b2c3d"
 run "$deep" COLUMNS=40
@@ -144,11 +156,18 @@ color "closed port in red" "${esc}[31m✗ proxy:9${esc}[0m"
 rm -f "$work"/tmp/claude-statusline-proxy-*
 run "$(payload "$rl_ok")" ANTHROPIC_BASE_URL=http://127.0.0.1:9 HEADROOM_PORT=9
 has "closed port named by HEADROOM_PORT" "│ ✗ headroom:9 │"
+rm -f "$work"/tmp/claude-statusline-proxy-*
+run "$(payload "$rl_ok")" ANTHROPIC_BASE_URL=http://127.0.0.1:9 HEADROOM_PORT=9 PATH="$work/nocurl"
+color "no curl: dim, not green" "${esc}[2mheadroom:9${esc}[0m"
+run "$(payload "$rl_ok")" ANTHROPIC_BASE_URL=http://127.0.0.1:9 TMPDIR="$work/missing"
+quiet "no TMPDIR to write to"
+has "no TMPDIR to write to: same line" "│ ✗ proxy:9 │"
 if command -v python3 >/dev/null 2>&1; then
   mkdir -p "$work/www"
-  # a tiny HTTP server: GET /name answers with the file www/name, whose first word is the status code
+  # a tiny HTTP server: GET /name answers with the file www/name, whose first word is the status code,
+  # or "hang" to leave the request without an answer
   python3 -u -c '
-import http.server, os, sys
+import http.server, os, sys, time
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         try:
@@ -156,12 +175,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 code, body = f.read().split(" ", 1)
         except (OSError, ValueError):
             code, body = "404", "not found"
+        if code == "hang":
+            time.sleep(2)
+            return
         self.send_response(int(code))
         self.end_headers()
         self.wfile.write(body.encode())
     def log_message(self, *args):
         pass
-server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 print("port", server.server_address[1], flush=True)
 server.serve_forever()
 ' "$work/www" > "$work/srv.log" 2>&1 &
@@ -173,10 +195,42 @@ server.serve_forever()
     sleep 0.1
   done
   if [ -n "$port" ]; then
-    printf '200 {"service":"headroom-proxy","status":"healthy","ready":true}' > "$work/www/readyz"
+    ready='200 {"service":"headroom-proxy","status":"healthy","ready":true}'
+    alive='200 {"service":"headroom-proxy","status":"healthy","alive":true}'
+    green="${esc}[32m●${esc}[0m headroom:$port"
+    yellow="${esc}[33m! headroom:$port${esc}[0m"
+    # again [VAR=value ...]: a minute later, so that the port is probed again
+    again() {
+      local cache="$work/tmp/claude-statusline-proxy-$port" ts rest
+      read -r ts rest < "$cache"
+      printf '%s %s\n' "$((ts - 60))" "$rest" > "$cache"
+      run "$(payload "$rl_ok")" ANTHROPIC_BASE_URL="http://127.0.0.1:$port" "$@"
+    }
+    printf '%s' "$ready" > "$work/www/readyz"
     rm -f "$work"/tmp/claude-statusline-proxy-*
     run "$(payload "$rl_ok")" ANTHROPIC_BASE_URL="http://127.0.0.1:$port"
-    color "Headroom ready: green dot" "${esc}[32m●${esc}[0m headroom:$port"
+    color "Headroom ready: green dot" "$green"
+    again http_proxy=http://127.0.0.1:9
+    color "http_proxy does not get in the way" "$green"
+    printf 'hang -' > "$work/www/readyz"
+    printf '%s' "$alive" > "$work/www/livez"
+    again; again
+    color "/readyz slow twice but /livez answers: still green" "$green"
+    printf 'hang -' > "$work/www/livez"
+    again
+    color "no answer once: the last result stands" "$green"
+    again
+    color "no answer twice in a row: yellow" "$yellow"
+    quiet "no answer"
+    printf '%s' "$ready" > "$work/www/readyz"
+    again
+    color "it answers again: green" "$green"
+    printf 'hang -' > "$work/www/readyz"
+    rm -f "$work"/tmp/claude-statusline-proxy-*
+    run "$(payload "$rl_ok")" ANTHROPIC_BASE_URL="http://127.0.0.1:$port" HEADROOM_PORT="$port"
+    color "no answer yet: dim, not green" "${esc}[2mheadroom:$port${esc}[0m"
+    again HEADROOM_PORT="$port"
+    color "still no answer: yellow" "$yellow"
     printf '503 {"service":"headroom-proxy","status":"unhealthy","ready":false}' > "$work/www/readyz"
     rm -f "$work"/tmp/claude-statusline-proxy-*
     run "$(payload "$rl_ok")" ANTHROPIC_BASE_URL="http://127.0.0.1:$port"
@@ -224,6 +278,68 @@ $txt
 EOF
   if [ "$fits" = 1 ]; then ok "COLUMNS=$c fits (columns:$widths)"; else bad "COLUMNS=$c: columns$widths" "$txt"; fi
 done
+
+echo "# install and uninstall"
+ihome="$work/ihome" conf="$work/ihome/.claude"
+ours='bash ~/.claude/statusline.sh'
+# fresh [SETTINGS]: an empty home folder, with that settings.json when given
+fresh() { rm -rf "$ihome"; mkdir -p "$conf"; if [ -n "${1:-}" ]; then printf '%s' "$1" > "$conf/settings.json"; fi; }
+# setup [VAR=value ...] SCRIPT [ARGS]: runs it in that home folder: sets $txt (all its output) and $code
+setup() { txt=$(env -i HOME="$ihome" PATH="$base_path" "$@" 2>&1); code=$?; }
+setting() { jq -r "$1" "$conf/settings.json"; }
+
+rm -rf "$ihome"; mkdir "$ihome"
+setup "$root/install.sh"
+is "install: statusLine set" "$code $(setting .statusLine.command)" "0 $ours"
+is "install: script linked" "$(readlink "$conf/statusline.sh")" "$root/statusline.sh"
+before=$(cat "$conf/settings.json")
+setup "$root/install.sh"
+is "install again: same settings" "$code $(cat "$conf/settings.json")" "0 $before"
+setup PATH="$work/nojq" /bin/bash "$root/uninstall.sh"
+is "uninstall without jq: stops, statusLine still set" "$code $(setting .statusLine.command)" "1 $ours"
+there "uninstall without jq: script kept" "$conf/statusline.sh"
+setup "$root/uninstall.sh"
+is "uninstall: statusLine removed" "$code $(setting .statusLine)" "0 null"
+gone "uninstall: script deleted" "$conf/statusline.sh"
+there "uninstall: the linked script is untouched" "$root/statusline.sh"
+
+fresh
+printf '{"model":"opus","statusLine":{"type":"command","command":"~/mine.sh","refreshInterval":30}}' > "$ihome/dotfile.json"
+ln -s "$ihome/dotfile.json" "$conf/settings.json"
+echo mine > "$conf/statusline.sh"
+setup "$root/install.sh" --copy
+is "install over another status line: command replaced, other keys kept" \
+  "$(setting '"\(.model) \(.statusLine.command) \(.statusLine.refreshInterval)"')" "opus $ours 30"
+is "a linked settings.json stays a link" "$(readlink "$conf/settings.json")" "$ihome/dotfile.json"
+is "install --copy: a file, not a link" "$(readlink "$conf/statusline.sh"; cmp "$conf/statusline.sh" "$root/statusline.sh" && echo same)" "same"
+is "the previous script is kept" "$(cat "$conf"/statusline.sh.bak-*)" "mine"
+setup "$root/uninstall.sh"
+is "uninstall after --copy: the other settings are kept" "$(setting '"\(.model) \(.statusLine)"')" "opus null"
+gone "uninstall after --copy: script deleted" "$conf/statusline.sh"
+
+fresh 'not json'
+setup "$root/install.sh"
+is "install: a broken settings.json is left alone" "$code $(cat "$conf/settings.json")" "1 not json"
+
+fresh '{"statusLine":{"type":"command","command":"/bin/bash ~/.claude/statusline.sh"}}'
+cp "$root/statusline.sh" "$conf/"
+setup "$root/uninstall.sh"
+there "uninstall: script kept when statusLine runs it in another way" "$conf/statusline.sh"
+fresh '{"statusLine":{"type":"command","command":"npx another-status-line"}}'
+cp "$root/statusline.sh" "$conf/"
+setup "$root/uninstall.sh"
+gone "uninstall: script deleted when statusLine runs something else" "$conf/statusline.sh"
+fresh '{}'
+echo '# https://github.com/someone-else/claude-statusline' > "$conf/statusline.sh"
+setup "$root/uninstall.sh"
+there "uninstall: script of another project kept" "$conf/statusline.sh"
+
+fresh
+setup CLAUDE_CONFIG_DIR="$ihome/other" "$root/install.sh"
+is "CLAUDE_CONFIG_DIR: install" "$(jq -r .statusLine.command "$ihome/other/settings.json")" "bash '$ihome/other/statusline.sh'"
+setup CLAUDE_CONFIG_DIR="$ihome/other" "$root/uninstall.sh"
+is "CLAUDE_CONFIG_DIR: uninstall" "$(jq -r .statusLine "$ihome/other/settings.json")" "null"
+gone "CLAUDE_CONFIG_DIR: script deleted" "$ihome/other/statusline.sh"
 
 echo
 echo "$pass passed, $fail failed"
